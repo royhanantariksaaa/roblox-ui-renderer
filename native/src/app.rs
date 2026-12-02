@@ -212,6 +212,9 @@ pub struct NativeApp {
     replay: Option<DesktopReplay>,
     /// RUR_TEST_SCREENSHOT=<png>: the window's own frame, saved once the stories and the story have settled
     screenshot: Option<TestScreenshot>,
+    auto_reload: bool,
+    watch_count: Option<u64>,
+    pending_reload_at: Option<Instant>,
 }
 
 /// RUR_TEST_SCREENSHOT=<png>: once the story list and the story have settled for a second, the window's frame is
@@ -311,6 +314,15 @@ impl NativeApp {
         // A timestamp (and a submission-to-completion time) for every drawn frame: the profiler's GPU lane
         gpu.set_timestamp_interval(1);
         let now = Instant::now();
+        let watch_dir = if options.project.is_dir() {
+            options.project.clone()
+        } else {
+            options.project
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| options.project.clone())
+        };
+        let watch_count = crate::watch::changes(&watch_dir, crate::watch::Scope::Everything);
         let catalog = Catalog::load(options.project.clone(), options.roots.clone());
         let assets = AssetStore::new(options.repo.clone(), options.offline);
         let mut app = Self {
@@ -371,6 +383,9 @@ impl NativeApp {
             frames: 0,
             replay: None,
             screenshot: TestScreenshot::from_env(),
+            auto_reload: true,
+            watch_count,
+            pending_reload_at: None,
         };
         if let Some(path) = app.options.actions.clone() {
             match DesktopReplay::load(&path) {
@@ -403,6 +418,42 @@ impl NativeApp {
             }
         }
         Ok(app)
+    }
+
+    fn watch_root(&self) -> PathBuf {
+        if self.options.project.is_dir() {
+            self.options.project.clone()
+        } else {
+            self.options
+                .project
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.options.project.clone())
+        }
+    }
+
+    fn poll_auto_reload(&mut self, ctx: &egui::Context) {
+        if !self.auto_reload || self.options.story.is_none() {
+            return;
+        }
+        let root = self.watch_root();
+        if let Some(count) = crate::watch::changes(&root, crate::watch::Scope::Everything) {
+            if self.watch_count != Some(count) {
+                self.watch_count = Some(count);
+                self.pending_reload_at = Some(Instant::now() + Duration::from_millis(120));
+            }
+        }
+        if self
+            .pending_reload_at
+            .is_some_and(|at| Instant::now() >= at)
+        {
+            self.pending_reload_at = None;
+            self.standby = None;
+            if let Some(story) = self.options.story.clone() {
+                self.open_story(story);
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(200));
     }
 
     fn open_story(&mut self, path: PathBuf) {
@@ -928,8 +979,11 @@ impl NativeApp {
                     .add_enabled(self.options.story.is_some(), egui::Button::new("Reload"))
                     .clicked()
                 {
+                    self.standby = None;
                     self.open_story(self.options.story.clone().unwrap());
                 }
+                ui.checkbox(&mut self.auto_reload, "Auto-reload")
+                    .on_hover_text("Reload automatically when project files change (Ctrl+R)");
                 if ui
                     .selectable_label(self.paused, if self.paused { "Resume" } else { "Pause" })
                     .clicked()
@@ -1243,6 +1297,13 @@ impl NativeApp {
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F6)) {
             self.show_micro = !self.show_micro;
         }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::R)) {
+            if let Some(story) = self.options.story.clone() {
+                self.standby = None;
+                self.open_story(story);
+            }
+        }
+        self.poll_auto_reload(ctx);
         {
             let _scope = crate::microprofile::scope("Receive replies");
             let received = Instant::now();
